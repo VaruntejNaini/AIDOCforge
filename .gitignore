@@ -1,0 +1,11 @@
+node_modules/
+client/node_modules/
+server/node_modules/
+ai-service/.venv/
+.env
+.env.local
+.idea/
+.vscode/
+.DS_Store
+/uploads/*
+/generated/*
