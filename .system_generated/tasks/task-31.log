@@ -1,7 +1,0 @@
-mkdir : A positional parameter cannot be found that accepts argument 'c:/Users/Varuntej/OneDrive/Desktop/Aidoc/server'.
-At line:1 char:1
-+ mkdir -p "c:/Users/Varuntej/OneDrive/Desktop/Aidoc/client" "c:/Users/ ...
-+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : InvalidArgument: (:) [mkdir], ParameterBindingException
-    + FullyQualifiedErrorId : PositionalParameterNotFound,mkdir
- 
