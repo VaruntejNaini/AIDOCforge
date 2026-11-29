@@ -1,0 +1,15 @@
+process.env.JWT_SECRET = 'docforge-test-only-jwt-secret-test-value';
+process.env.PORT = '5000';
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/docforge-test';
+process.env.REDIS_HOST = '127.0.0.1';
+process.env.REDIS_PORT = '6379';
+process.env.CORS_ORIGIN = 'http://localhost:5173';
+process.env.AI_SERVICE_URL = 'http://127.0.0.1:8000';
+process.env.AI_SERVICE_TIMEOUT_MS = '300000';
+process.env.MAX_GENERATION_CONTENT_CHARS = '2000000';
+process.env.MAX_REQUEST_BODY_SIZE_MB = '12';
+process.env.GENERATION_JOB_ATTEMPTS = '3';
+process.env.GENERATION_BACKOFF_MS = '1000';
+process.env.RATE_LIMIT_WINDOW_MS = '900000';
+process.env.AUTH_RATE_LIMIT_MAX = '10';
+process.env.GENERATION_RATE_LIMIT_MAX = '10';

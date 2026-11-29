@@ -21,8 +21,8 @@ router.get('/', listProjects);
 router.post(
   '/',
   [
-    body('name').notEmpty().withMessage('Name required'),
-    body('description').optional().isString(),
+    body('name').isString().trim().notEmpty().isLength({ max: 120 }),
+    body('description').optional().isString().isLength({ max: 2_000 }),
   ],
   validateRequest,
   createProject,
@@ -39,8 +39,8 @@ router.put(
   '/:id',
   [
     param('id').isMongoId().withMessage('Valid project ID required'),
-    body('name').optional().isString(),
-    body('description').optional().isString(),
+    body('name').optional().isString().trim().notEmpty().isLength({ max: 120 }),
+    body('description').optional().isString().isLength({ max: 2_000 }),
   ],
   validateRequest,
   updateProject,

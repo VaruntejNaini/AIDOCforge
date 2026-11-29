@@ -1,25 +1,46 @@
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
 import uvicorn
 from fastapi import FastAPI
+
 from app.api.v1.endpoints import router as api_router
+from app.core.config import get_settings
 from app.services.model_service import ModelService
 
-app = FastAPI(title="DocForge AI Service", version="0.1.0")
 
-# Global model service instance (will be populated on startup)
-model_service: ModelService | None = None
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    model_service = ModelService(settings=settings)
+    application.state.model_service = model_service
+    try:
+        yield
+    finally:
+        await model_service.close()
 
-@app.on_event("startup")
-async def startup_event():
-    global model_service
-    model_service = ModelService()
-    # You could add additional startup checks here
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    # Clean up resources if needed (e.g., torch.cuda.empty_cache())
-    pass
+app = FastAPI(
+    title="DocForge AI Service",
+    description="Hosted-LLM processing service for DocForge AI.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+
+@app.get("/health", tags=["system"])
+async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "docforge-ai"}
+
 
 app.include_router(api_router, prefix="/api/v1")
 
+
 if __name__ == "__main__":
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    settings = get_settings()
+    uvicorn.run(
+        "app.main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=settings.environment == "development",
+    )

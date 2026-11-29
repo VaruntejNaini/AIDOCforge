@@ -1,33 +1,36 @@
-import express from 'express';
 import mongoose from 'mongoose';
-import dotenv from 'dotenv';
+import { app } from './app';
+import CONFIG, { validateServerConfig } from './config';
+import { generationQueue } from './queues/generationQueue';
 
-dotenv.config();
+async function startServer(): Promise<void> {
+  validateServerConfig();
+  await mongoose.connect(CONFIG.MONGODB_URI, {
+    serverSelectionTimeoutMS: 10_000,
+  });
 
-import authRouter from './routes/auth';
-import generationRouter from './routes/generation';
-import projectsRouter from './routes/projects';
-import { errorHandler } from './middleware/errorHandler';
-const app = express();
-app.use(express.json());
+  const server = app.listen(CONFIG.PORT, () => {
+    console.log(`Server listening on port ${CONFIG.PORT}`);
+  });
 
-app.use('/api/auth', authRouter);
-app.use('/api/generation', generationRouter);
-app.use('/api/projects', projectsRouter);
-app.use(errorHandler);
-
-const PORT = process.env.PORT || 3000;
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/aidoc';
-
-async function start() {
-  try {
-    await mongoose.connect(MONGODB_URI);
-    console.log('Connected to MongoDB');
-    app.listen(PORT, () => console.log(`Server listening on port ${PORT}`));
-  } catch (err) {
-    console.error('Failed to start server:', err);
-    process.exit(1);
-  }
+  const shutdown = async () => {
+    server.close(async () => {
+      await generationQueue.close();
+      await mongoose.disconnect();
+      process.exit(0);
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
-start().catch(console.error);
 
+if (require.main === module) {
+  startServer().catch(async () => {
+    await generationQueue.close().catch(() => undefined);
+    await mongoose.disconnect().catch(() => undefined);
+    console.error('Server startup failed. Check backend configuration and dependencies.');
+    process.exitCode = 1;
+  });
+}
+
+export { startServer };
