@@ -199,4 +199,30 @@ describe('AI service client', () => {
       httpStatus: 502,
     });
   });
+
+  it('treats a marked output-size violation as non-retryable', async () => {
+    const error = new AxiosError('sensitive output details');
+    Object.defineProperty(error, 'response', {
+      value: {
+        status: 422,
+        headers: {
+          'x-docforge-error-code': 'AI_OUTPUT_SIZE_LIMIT_EXCEEDED',
+        },
+        data: { detail: 'sensitive output details' },
+      },
+    });
+    post.mockRejectedValue(error);
+
+    await expect(
+      generateWithAIService({
+        type: 'data-dictionary',
+        sourceContent: 'name\nAda\n',
+      }),
+    ).rejects.toMatchObject({
+      code: 'AI_OUTPUT_SIZE_LIMIT_EXCEEDED',
+      message: 'The generated output exceeded the configured size limit.',
+      retryable: false,
+      httpStatus: 422,
+    });
+  });
 });

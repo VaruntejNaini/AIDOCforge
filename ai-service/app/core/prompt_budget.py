@@ -63,3 +63,26 @@ class PromptBudget:
                 "The generation prompt exceeds the configured context budget."
             )
         return input_tokens, output_tokens, total_tokens
+
+    def maximum_output_tokens(
+        self,
+        *,
+        system_instructions: str,
+        user_prompt: str,
+    ) -> int:
+        low = 0
+        high = self.context_window_estimate_tokens
+        while low < high:
+            candidate = (low + high + 1) // 2
+            _, _, total_tokens = self.estimate_tokens(
+                system_instructions=system_instructions,
+                user_prompt=user_prompt,
+                expected_output_chars=(
+                    candidate * self.estimated_chars_per_token
+                ),
+            )
+            if total_tokens <= self.context_window_estimate_tokens:
+                low = candidate
+            else:
+                high = candidate - 1
+        return low

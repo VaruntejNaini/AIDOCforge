@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     groq_model: str
     request_timeout_seconds: float = Field(default=90.0, gt=0)
     max_completion_tokens: int = Field(default=4096, gt=0)
+    min_completion_tokens: int = Field(default=256, gt=0)
+    max_completion_budget_escalations: int = Field(default=2, ge=0)
+    completion_budget_escalation_factor: float = Field(default=1.5, gt=1)
     temperature: float = Field(default=0.2, ge=0, le=2)
     max_csv_size_chars: int = Field(default=2_000_000, gt=0)
     max_csv_rows: int = Field(default=100_000, gt=0)
@@ -32,6 +35,9 @@ class Settings(BaseSettings):
     code_chunk_output_chars: int = Field(default=4_000, gt=0)
     code_aggregation_output_chars: int = Field(default=4_000, gt=0)
     code_synthesis_output_chars: int = Field(default=8_000, gt=0)
+    data_dictionary_output_chars: int = Field(default=12_000, gt=0)
+    code_chunk_min_split_chars: int = Field(default=512, gt=0)
+    code_chunk_max_split_depth: int = Field(default=5, ge=0)
 
     @field_validator("groq_model", mode="before")
     @classmethod

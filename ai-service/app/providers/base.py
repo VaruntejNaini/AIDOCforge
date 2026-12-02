@@ -10,6 +10,7 @@ class TokenUsage(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class NormalizedLLMResponse(BaseModel):
@@ -63,7 +64,21 @@ class ProviderEmptyResponseError(ProviderRequestError):
 
 
 class ProviderIncompleteResponseError(ProviderRequestError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        completion_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        finish_reason: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            provider_category="incomplete_response",
+        )
+        self.completion_tokens = completion_tokens
+        self.reasoning_tokens = reasoning_tokens
+        self.finish_reason = finish_reason
 
 
 class ProviderContextWindowError(ProviderRequestError):
@@ -80,6 +95,7 @@ def provider_error_category(exc: Exception) -> str | None:
         "context_window",
         "empty_response",
         "incomplete_response",
+        "output_size_violation",
         "request",
     }:
         return category
@@ -111,6 +127,9 @@ def safe_provider_error_message(category: str | None) -> str:
         "context_window": "The provider context limit was exceeded.",
         "empty_response": "The provider returned no usable completion.",
         "incomplete_response": "The provider returned an incomplete completion.",
+        "output_size_violation": (
+            "The generated output exceeded its configured size limit."
+        ),
         "request": "The provider rejected the generation request.",
     }
     return messages.get(category or "", "The generation stage failed.")

@@ -170,6 +170,16 @@ class GroqProvider(BaseLLMProvider):
             "completion_tokens_details",
             None,
         )
+        completion_tokens = getattr(
+            usage_response,
+            "completion_tokens",
+            None,
+        )
+        reasoning_tokens = getattr(
+            completion_details,
+            "reasoning_tokens",
+            None,
+        )
         response_model = getattr(response, "model", None)
         tool_calls = getattr(message, "tool_calls", None)
         diagnostics = {
@@ -190,11 +200,7 @@ class GroqProvider(BaseLLMProvider):
             "completion_tokens": getattr(
                 usage_response, "completion_tokens", None
             ),
-            "reasoning_tokens": getattr(
-                completion_details,
-                "reasoning_tokens",
-                None,
-            ),
+            "reasoning_tokens": reasoning_tokens,
             "requested_completion_tokens": max_completion_tokens,
         }
         if not choice_count:
@@ -205,7 +211,10 @@ class GroqProvider(BaseLLMProvider):
         if finish_reason == "length":
             self._log_completion_diagnostics(diagnostics, "incomplete_response")
             raise ProviderIncompleteResponseError(
-                "The provider returned an incomplete, length-limited response."
+                "The provider returned an incomplete, length-limited response.",
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+                finish_reason=finish_reason,
             )
         if content is None or not str(content).strip():
             self._log_completion_diagnostics(diagnostics, "empty_response")
@@ -222,6 +231,7 @@ class GroqProvider(BaseLLMProvider):
                     usage_response, "completion_tokens", None
                 ),
                 total_tokens=getattr(usage_response, "total_tokens", None),
+                reasoning_tokens=reasoning_tokens,
             )
 
         return NormalizedLLMResponse(

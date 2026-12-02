@@ -181,6 +181,37 @@ describe('generation worker', () => {
     );
   });
 
+  it('fails output-size violations without retrying the BullMQ job', async () => {
+    setGeneration();
+    generateWithAI.mockRejectedValue(
+      new AIServiceError(
+        'AI_OUTPUT_SIZE_LIMIT_EXCEEDED',
+        'The generated output exceeded the configured size limit.',
+        false,
+        422,
+      ),
+    );
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(processGenerationJob(mockJob(0, 3))).rejects.toBeInstanceOf(
+      UnrecoverableError,
+    );
+
+    expect(generateWithAI).toHaveBeenCalledTimes(1);
+    expect(generationModel.updateOne).toHaveBeenLastCalledWith(
+      { _id: generationId, status: { $ne: 'completed' } },
+      {
+        $set: {
+          status: 'failed',
+          error: {
+            code: 'AI_OUTPUT_SIZE_LIMIT_EXCEEDED',
+            message: 'The generated output exceeded the configured size limit.',
+          },
+        },
+      },
+    );
+  });
+
   it('fails deterministic incomplete generations without retrying the job', async () => {
     setGeneration();
     generateWithAI.mockRejectedValue(

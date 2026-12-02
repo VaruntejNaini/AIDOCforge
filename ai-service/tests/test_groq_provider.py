@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from groq import (
     APIConnectionError,
     APITimeoutError,
@@ -14,7 +15,11 @@ from groq import (
 )
 from pydantic import ValidationError
 
-from app.api.v1.endpoints import _generation_error
+from app.api.v1.endpoints import (
+    _generation_error,
+    generate_code_documentation as generate_code_documentation_endpoint,
+    generate_data_dictionary as generate_data_dictionary_endpoint,
+)
 from app.core.config import Settings
 from app.providers.groq import GroqProvider
 from app.providers.base import (
@@ -28,6 +33,8 @@ from app.providers.base import (
     ProviderRequestError,
     ProviderTimeoutError,
 )
+from app.schemas.generation import CodeDocumentationRequest, DataDictionaryRequest
+from app.services.model_service import OutputSizeViolationError
 
 
 def test_groq_provider_normalizes_mocked_response(
@@ -80,6 +87,7 @@ def test_groq_provider_normalizes_mocked_response(
     assert result.finish_reason == "stop"
     assert result.token_usage is not None
     assert result.token_usage.total_tokens == 32
+    assert result.token_usage.reasoning_tokens == 7
     log_record = caplog.records[-1]
     assert log_record.model_name == "mock-model"
     assert log_record.finish_reason == "stop"
@@ -95,6 +103,55 @@ def test_groq_provider_normalizes_mocked_response(
     assert log_record.response_status == "accepted"
     assert "# Documentation" not in caplog.text
     assert "Test prompt" not in caplog.text
+
+
+@pytest.mark.parametrize("include_usage", [False, True])
+def test_missing_reasoning_token_metadata_is_optional(
+    include_usage: bool,
+) -> None:
+    usage = (
+        SimpleNamespace(
+            prompt_tokens=4,
+            completion_tokens=5,
+            total_tokens=9,
+        )
+        if include_usage
+        else None
+    )
+    provider = GroqProvider("test-placeholder", "test-model", 30)
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=AsyncMock(
+                    return_value=SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(content="valid output"),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage=usage,
+                        model="test-model",
+                    )
+                )
+            )
+        ),
+        close=AsyncMock(),
+    )
+
+    result = asyncio.run(
+        provider.generate(
+            "Test",
+            max_completion_tokens=100,
+            temperature=0.2,
+        )
+    )
+
+    if include_usage:
+        assert result.token_usage is not None
+        assert result.token_usage.reasoning_tokens is None
+    else:
+        assert result.token_usage is None
 
 
 @pytest.mark.parametrize(
@@ -424,6 +481,46 @@ def test_incomplete_response_marks_request_as_terminal_for_worker() -> None:
     }
 
 
+@pytest.mark.parametrize("endpoint_name", ["data_dictionary", "code_documentation"])
+def test_output_size_violation_is_terminal_422_for_both_endpoints(
+    endpoint_name: str,
+) -> None:
+    output_error = OutputSizeViolationError()
+    model_service = SimpleNamespace()
+    if endpoint_name == "data_dictionary":
+        model_service.generate_data_dictionary = AsyncMock(
+            side_effect=output_error
+        )
+        endpoint = generate_data_dictionary_endpoint
+        payload = DataDictionaryRequest(csv_content="name\nAda\n")
+    else:
+        model_service.generate_code_documentation = AsyncMock(
+            side_effect=output_error
+        )
+        endpoint = generate_code_documentation_endpoint
+        payload = CodeDocumentationRequest(source_code="print('safe')")
+
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(endpoint(payload=payload, model_service=model_service))
+
+    assert raised.value.status_code == 422
+    assert raised.value.status_code != 502
+    assert raised.value.detail == (
+        "The generated output exceeded the configured size limit."
+    )
+    assert raised.value.headers == {
+        "X-DocForge-Error-Code": "AI_OUTPUT_SIZE_LIMIT_EXCEEDED"
+    }
+
+
+def test_generic_provider_request_failure_remains_http_502() -> None:
+    error = _generation_error(ProviderRequestError("sensitive provider detail"))
+
+    assert error.status_code == 502
+    assert error.detail == "The generation provider is temporarily unavailable."
+    assert error.headers is None
+
+
 def test_length_finish_reason_is_incomplete(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -442,6 +539,9 @@ def test_length_finish_reason_is_incomplete(
                         usage=SimpleNamespace(
                             prompt_tokens=50,
                             completion_tokens=100,
+                            completion_tokens_details=SimpleNamespace(
+                                reasoning_tokens=37,
+                            ),
                         ),
                         model="test-model",
                     )
@@ -452,19 +552,13 @@ def test_length_finish_reason_is_incomplete(
     )
 
     with caplog.at_level(logging.WARNING, logger="app.providers.groq"):
-        try:
+        with pytest.raises(ProviderIncompleteResponseError) as raised:
             asyncio.run(
                 provider.generate(
                     "Test",
                     max_completion_tokens=100,
                     temperature=0.2,
                 )
-            )
-        except ProviderIncompleteResponseError:
-            pass
-        else:
-            raise AssertionError(
-                "Length finish reason did not raise an incomplete error"
             )
 
     log_record = caplog.records[-1]
@@ -473,8 +567,13 @@ def test_length_finish_reason_is_incomplete(
     assert log_record.content_length == len("truncated")
     assert log_record.prompt_tokens == 50
     assert log_record.completion_tokens == 100
+    assert log_record.reasoning_tokens == 37
     assert log_record.requested_completion_tokens == 100
     assert log_record.response_status == "incomplete_response"
+    assert raised.value.completion_tokens == 100
+    assert raised.value.reasoning_tokens == 37
+    assert raised.value.finish_reason == "length"
+    assert "truncated" not in caplog.text
 
 
 def test_context_window_exception_is_classified() -> None:

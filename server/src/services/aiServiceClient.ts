@@ -138,6 +138,17 @@ function mapRequestError(error: unknown): AIServiceError {
       status,
     );
   }
+  if (
+    error.response?.headers?.['x-docforge-error-code'] ===
+    'AI_OUTPUT_SIZE_LIMIT_EXCEEDED'
+  ) {
+    return new AIServiceError(
+      'AI_OUTPUT_SIZE_LIMIT_EXCEEDED',
+      'The generated output exceeded the configured size limit.',
+      false,
+      status,
+    );
+  }
   if (status === 429 || (typeof status === 'number' && status >= 500)) {
     return new AIServiceError(
       'AI_SERVICE_UNAVAILABLE',

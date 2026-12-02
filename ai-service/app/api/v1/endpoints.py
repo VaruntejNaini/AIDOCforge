@@ -17,7 +17,7 @@ from app.schemas.generation import (
 )
 from app.services.csv_service import CSVProcessingError
 from app.services.code_service import CodeProcessingError
-from app.services.model_service import ModelService
+from app.services.model_service import ModelService, OutputSizeViolationError
 from app.services.evidence_manifest import EvidenceIntegrityError
 router = APIRouter()
 
@@ -42,6 +42,14 @@ def _generation_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="The generation request exceeded the provider context limit.",
+        )
+    if isinstance(exc, OutputSizeViolationError):
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The generated output exceeded the configured size limit.",
+            headers={
+                "X-DocForge-Error-Code": "AI_OUTPUT_SIZE_LIMIT_EXCEEDED",
+            },
         )
     if isinstance(exc, ProviderIncompleteResponseError):
         return HTTPException(
