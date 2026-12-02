@@ -7,6 +7,7 @@ export class AIServiceError extends Error {
     readonly code: string,
     message: string,
     readonly retryable: boolean,
+    readonly httpStatus?: number,
   ) {
     super(message);
     this.name = 'AIServiceError';
@@ -123,6 +124,18 @@ function mapRequestError(error: unknown): AIServiceError {
       'AI_SERVICE_TIMEOUT',
       'The AI service request timed out.',
       true,
+      status,
+    );
+  }
+  if (
+    error.response?.headers?.['x-docforge-error-code'] ===
+    'AI_GENERATION_INCOMPLETE'
+  ) {
+    return new AIServiceError(
+      'AI_GENERATION_INCOMPLETE',
+      'The AI service returned an incomplete response.',
+      false,
+      status,
     );
   }
   if (status === 429 || (typeof status === 'number' && status >= 500)) {
@@ -130,6 +143,7 @@ function mapRequestError(error: unknown): AIServiceError {
       'AI_SERVICE_UNAVAILABLE',
       'The AI service is temporarily unavailable.',
       true,
+      status,
     );
   }
   if (typeof status === 'number') {
@@ -137,12 +151,14 @@ function mapRequestError(error: unknown): AIServiceError {
       'AI_SERVICE_REJECTED',
       'The AI service could not process this generation request.',
       false,
+      status,
     );
   }
   return new AIServiceError(
     'AI_SERVICE_UNAVAILABLE',
     'The AI service is temporarily unavailable.',
     true,
+    status,
   );
 }
 

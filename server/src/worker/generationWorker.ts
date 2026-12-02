@@ -13,12 +13,14 @@ function failureDetails(error: unknown): {
   code: string;
   message: string;
   retryable: boolean;
+  httpStatus?: number;
 } {
   if (error instanceof AIServiceError) {
     return {
       code: error.code,
       message: error.message,
       retryable: error.retryable,
+      httpStatus: error.httpStatus,
     };
   }
   return {
@@ -73,6 +75,16 @@ export async function processGenerationJob(
     return { generationId: generation.id };
   } catch (error) {
     const failure = failureDetails(error);
+    console.error(
+      JSON.stringify({
+        event: 'generation_attempt_failed',
+        jobId: job.id,
+        exceptionClass:
+          error instanceof Error ? error.constructor.name : 'UnknownError',
+        errorCode: failure.code,
+        httpStatus: failure.httpStatus,
+      }),
+    );
     const attemptNumber = job.attemptsMade + 1;
     const maxAttempts = job.opts.attempts ?? CONFIG.GENERATION_JOB_ATTEMPTS;
     const terminal = !failure.retryable || attemptNumber >= maxAttempts;

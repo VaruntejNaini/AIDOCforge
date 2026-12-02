@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -29,7 +30,9 @@ from app.providers.base import (
 )
 
 
-def test_groq_provider_normalizes_mocked_response() -> None:
+def test_groq_provider_normalizes_mocked_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = GroqProvider(
         api_key="test-placeholder",
         model="configured-test-model",
@@ -50,6 +53,9 @@ def test_groq_provider_normalizes_mocked_response() -> None:
                             prompt_tokens=12,
                             completion_tokens=20,
                             total_tokens=32,
+                            completion_tokens_details=SimpleNamespace(
+                                reasoning_tokens=7,
+                            ),
                         ),
                         model="mock-model",
                     ),
@@ -59,13 +65,14 @@ def test_groq_provider_normalizes_mocked_response() -> None:
         close=AsyncMock(),
     )
 
-    result = asyncio.run(
-        provider.generate(
-            "Test prompt",
-            max_completion_tokens=100,
-            temperature=0.2,
+    with caplog.at_level(logging.INFO, logger="app.providers.groq"):
+        result = asyncio.run(
+            provider.generate(
+                "Test prompt",
+                max_completion_tokens=100,
+                temperature=0.2,
+            )
         )
-    )
 
     assert result.generated_text == "# Documentation"
     assert result.provider == "groq"
@@ -73,6 +80,67 @@ def test_groq_provider_normalizes_mocked_response() -> None:
     assert result.finish_reason == "stop"
     assert result.token_usage is not None
     assert result.token_usage.total_tokens == 32
+    log_record = caplog.records[-1]
+    assert log_record.model_name == "mock-model"
+    assert log_record.finish_reason == "stop"
+    assert log_record.choice_count == 1
+    assert log_record.message_content_is_null is False
+    assert log_record.content_length == len("# Documentation")
+    assert log_record.refusal_present is False
+    assert log_record.tool_call_count == 0
+    assert log_record.prompt_tokens == 12
+    assert log_record.completion_tokens == 20
+    assert log_record.reasoning_tokens == 7
+    assert log_record.requested_completion_tokens == 100
+    assert log_record.response_status == "accepted"
+    assert "# Documentation" not in caplog.text
+    assert "Test prompt" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_reasoning_effort"),
+    [
+        ("openai/gpt-oss-120b", "low"),
+        ("openai/gpt-oss-20b", "low"),
+        ("llama-3.3-70b-versatile", None),
+    ],
+)
+def test_reasoning_effort_is_only_sent_for_supported_models(
+    model: str,
+    expected_reasoning_effort: str | None,
+) -> None:
+    create = AsyncMock(
+        return_value=SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok"),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+            model=model,
+        )
+    )
+    provider = GroqProvider("test-placeholder", model, 30)
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+        close=AsyncMock(),
+    )
+
+    asyncio.run(
+        provider.generate(
+            "Test",
+            max_completion_tokens=100,
+            temperature=0.2,
+            reasoning_effort="low",
+        )
+    )
+
+    kwargs = create.await_args.kwargs
+    if expected_reasoning_effort is None:
+        assert "reasoning_effort" not in kwargs
+    else:
+        assert kwargs["reasoning_effort"] == expected_reasoning_effort
 
 
 def test_groq_request_uses_completion_token_parameter() -> None:
@@ -204,7 +272,7 @@ def test_sdk_exception_is_sanitized() -> None:
         raise AssertionError("SDK failure did not raise a provider request error")
 
 
-def test_empty_choices_are_rejected() -> None:
+def test_empty_choices_are_rejected(caplog: pytest.LogCaptureFixture) -> None:
     provider = GroqProvider("test-placeholder", "test-model", 30)
     provider._client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -221,21 +289,31 @@ def test_empty_choices_are_rejected() -> None:
         close=AsyncMock(),
     )
 
-    try:
-        asyncio.run(
-            provider.generate(
-                "Test",
-                max_completion_tokens=100,
-                temperature=0.2,
+    with caplog.at_level(logging.WARNING, logger="app.providers.groq"):
+        try:
+            asyncio.run(
+                provider.generate(
+                    "Test",
+                    max_completion_tokens=100,
+                    temperature=0.2,
+                )
             )
-        )
-    except ProviderEmptyResponseError:
-        pass
-    else:
-        raise AssertionError("Empty choices did not raise an empty response error")
+        except ProviderEmptyResponseError:
+            pass
+        else:
+            raise AssertionError(
+                "Empty choices did not raise an empty response error"
+            )
+
+    log_record = caplog.records[-1]
+    assert log_record.choice_count == 0
+    assert log_record.message_content_is_null is True
+    assert log_record.content_length is None
+    assert log_record.requested_completion_tokens == 100
+    assert log_record.response_status == "empty_response"
 
 
-def test_whitespace_content_is_rejected() -> None:
+def test_whitespace_content_is_rejected(caplog: pytest.LogCaptureFixture) -> None:
     provider = GroqProvider("test-placeholder", "test-model", 30)
     provider._client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -244,7 +322,11 @@ def test_whitespace_content_is_rejected() -> None:
                     return_value=SimpleNamespace(
                         choices=[
                             SimpleNamespace(
-                                message=SimpleNamespace(content="  \n "),
+                                message=SimpleNamespace(
+                                    content="  \n ",
+                                    refusal="sensitive refusal text",
+                                    tool_calls=[object(), object()],
+                                ),
                                 finish_reason="stop",
                             )
                         ],
@@ -257,21 +339,94 @@ def test_whitespace_content_is_rejected() -> None:
         close=AsyncMock(),
     )
 
-    try:
-        asyncio.run(
-            provider.generate(
-                "Test",
-                max_completion_tokens=100,
-                temperature=0.2,
+    with caplog.at_level(logging.WARNING, logger="app.providers.groq"):
+        try:
+            asyncio.run(
+                provider.generate(
+                    "Test",
+                    max_completion_tokens=100,
+                    temperature=0.2,
+                )
             )
-        )
-    except ProviderEmptyResponseError:
-        pass
-    else:
-        raise AssertionError("Whitespace content did not raise an empty response error")
+        except ProviderEmptyResponseError:
+            pass
+        else:
+            raise AssertionError(
+                "Whitespace content did not raise an empty response error"
+            )
+
+    log_record = caplog.records[-1]
+    assert log_record.message_content_is_null is False
+    assert log_record.content_length == 4
+    assert log_record.refusal_present is True
+    assert log_record.tool_call_count == 2
+    assert log_record.response_status == "empty_response"
+    assert "sensitive refusal text" not in caplog.text
 
 
-def test_length_finish_reason_is_incomplete() -> None:
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "expected_error", "expected_status"),
+    [
+        (None, "length", ProviderIncompleteResponseError, "incomplete_response"),
+        (" \n ", "length", ProviderIncompleteResponseError, "incomplete_response"),
+        (" \n ", "stop", ProviderEmptyResponseError, "empty_response"),
+    ],
+)
+def test_empty_content_classification_respects_finish_reason(
+    content: str | None,
+    finish_reason: str,
+    expected_error: type[ProviderRequestError],
+    expected_status: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = GroqProvider("test-placeholder", "test-model", 30)
+    provider._client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=AsyncMock(
+                    return_value=SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(content=content),
+                                finish_reason=finish_reason,
+                            )
+                        ],
+                        usage=None,
+                        model="test-model",
+                    )
+                )
+            )
+        ),
+        close=AsyncMock(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.providers.groq"):
+        with pytest.raises(expected_error):
+            asyncio.run(
+                provider.generate(
+                    "Test",
+                    max_completion_tokens=100,
+                    temperature=0.2,
+                )
+            )
+
+    assert caplog.records[-1].response_status == expected_status
+
+
+def test_incomplete_response_marks_request_as_terminal_for_worker() -> None:
+    http_error = _generation_error(
+        ProviderIncompleteResponseError("length-limited output")
+    )
+
+    assert http_error.status_code == 502
+    assert http_error.headers == {
+        "X-DocForge-Error-Code": "AI_GENERATION_INCOMPLETE"
+    }
+
+
+def test_length_finish_reason_is_incomplete(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = GroqProvider("test-placeholder", "test-model", 30)
     provider._client = SimpleNamespace(
         chat=SimpleNamespace(
@@ -284,7 +439,10 @@ def test_length_finish_reason_is_incomplete() -> None:
                                 finish_reason="length",
                             )
                         ],
-                        usage=None,
+                        usage=SimpleNamespace(
+                            prompt_tokens=50,
+                            completion_tokens=100,
+                        ),
                         model="test-model",
                     )
                 )
@@ -293,18 +451,30 @@ def test_length_finish_reason_is_incomplete() -> None:
         close=AsyncMock(),
     )
 
-    try:
-        asyncio.run(
-            provider.generate(
-                "Test",
-                max_completion_tokens=100,
-                temperature=0.2,
+    with caplog.at_level(logging.WARNING, logger="app.providers.groq"):
+        try:
+            asyncio.run(
+                provider.generate(
+                    "Test",
+                    max_completion_tokens=100,
+                    temperature=0.2,
+                )
             )
-        )
-    except ProviderIncompleteResponseError:
-        pass
-    else:
-        raise AssertionError("Length finish reason did not raise an incomplete error")
+        except ProviderIncompleteResponseError:
+            pass
+        else:
+            raise AssertionError(
+                "Length finish reason did not raise an incomplete error"
+            )
+
+    log_record = caplog.records[-1]
+    assert log_record.finish_reason == "length"
+    assert log_record.choice_count == 1
+    assert log_record.content_length == len("truncated")
+    assert log_record.prompt_tokens == 50
+    assert log_record.completion_tokens == 100
+    assert log_record.requested_completion_tokens == 100
+    assert log_record.response_status == "incomplete_response"
 
 
 def test_context_window_exception_is_classified() -> None:
@@ -342,7 +512,13 @@ def _http_error_response(status_code: int) -> httpx.Response:
 
 
 @pytest.mark.parametrize(
-    ("exception", "expected_error"),
+    (
+        "exception",
+        "expected_error",
+        "expected_category",
+        "expected_status",
+        "expected_http_status",
+    ),
     [
         (
             AuthenticationError(
@@ -351,6 +527,9 @@ def _http_error_response(status_code: int) -> httpx.Response:
                 body={"secret": "provider-body"},
             ),
             ProviderAuthenticationError,
+            "authentication",
+            401,
+            502,
         ),
         (
             RateLimitError(
@@ -359,18 +538,27 @@ def _http_error_response(status_code: int) -> httpx.Response:
                 body={"secret": "provider-body"},
             ),
             ProviderRateLimitError,
+            "rate_limit",
+            429,
+            502,
         ),
         (
             APITimeoutError(
                 request=httpx.Request("POST", "https://example.invalid")
             ),
             ProviderTimeoutError,
+            "timeout",
+            None,
+            502,
         ),
         (
             APIConnectionError(
                 request=httpx.Request("POST", "https://example.invalid")
             ),
             ProviderConnectionError,
+            "connection",
+            None,
+            502,
         ),
         (
             BadRequestError(
@@ -379,16 +567,29 @@ def _http_error_response(status_code: int) -> httpx.Response:
                 body={"message": "provider-body"},
             ),
             ProviderContextWindowError,
+            "context_window",
+            400,
+            413,
         ),
         (
-            RuntimeError("sensitive generic provider response"),
+            RuntimeError(
+                "sensitive generic provider response "
+                "source=TOP_SECRET password=secret Bearer token"
+            ),
             ProviderRequestError,
+            "request",
+            None,
+            502,
         ),
     ],
 )
 def test_provider_failures_are_classified_and_sanitized(
     exception: Exception,
     expected_error: type[ProviderRequestError],
+    expected_category: str,
+    expected_status: int | None,
+    expected_http_status: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     provider = GroqProvider(
         "test-placeholder",
@@ -415,6 +616,26 @@ def test_provider_failures_are_classified_and_sanitized(
 
     assert "sensitive" not in str(raised.value)
     assert "provider-body" not in str(raised.value)
+    assert raised.value.__cause__ is exception
+    log_record = caplog.records[-1]
+    assert log_record.exception_class == type(exception).__name__
+    assert log_record.provider_category == expected_category
+    assert log_record.http_status == expected_status
+    assert raised.value.http_status == expected_status
+    assert len(log_record.diagnostic_message) <= 240
+    assert f"exception_class={type(exception).__name__}" in log_record.message
+    assert f"provider_category={expected_category}" in log_record.message
+    assert (
+        f"http_status={expected_status if expected_status is not None else 'unavailable'}"
+        in log_record.message
+    )
+    assert f"diagnostic_message={log_record.diagnostic_message}" in log_record.message
+    assert "sensitive" not in caplog.text
+    assert "provider-body" not in caplog.text
+    assert "TOP_SECRET" not in caplog.text
+    assert "password=secret" not in caplog.text
+    assert "Bearer token" not in caplog.text
     http_error = _generation_error(raised.value)
+    assert http_error.status_code == expected_http_status
     assert "sensitive" not in http_error.detail
     assert "provider-body" not in http_error.detail

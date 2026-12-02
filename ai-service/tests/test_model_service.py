@@ -1,8 +1,14 @@
 import asyncio
+import base64
+import json
+import logging
+import math
 import pytest
 from unittest.mock import AsyncMock
 
 from app.core.config import Settings
+from app.core.prompt_budget import GROQ_SYSTEM_INSTRUCTIONS
+from app.schemas.generation import CodeChunk
 from app.providers.base import NormalizedLLMResponse
 from app.providers.base import ProviderRequestError
 from app.providers.base import (
@@ -10,6 +16,7 @@ from app.providers.base import (
     ProviderIncompleteResponseError,
 )
 from app.services.model_service import ModelService
+from app.services.evidence_manifest import EvidenceManifest
 
 
 def test_data_dictionary_generation_returns_profile_and_mocked_generation() -> None:
@@ -72,6 +79,228 @@ def test_code_documentation_returns_structured_mocked_outputs() -> None:
     assert specification.generated_text == "# Generated documentation"
     assert runbook.generated_text == "# Generated documentation"
     assert provider.generate.await_count >= 5
+
+
+@pytest.mark.parametrize(
+    (
+        "configured_max_completion_tokens",
+    ),
+    [(4_096,), (600,)],
+)
+def test_chunk_analysis_truncation_splits_and_preserves_references(
+    configured_max_completion_tokens: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = AsyncMock()
+    incomplete = ProviderIncompleteResponseError("length-limited response")
+    provider_calls: list[tuple[str, int, str | None]] = []
+
+    async def generate(
+        prompt: str,
+        *,
+        max_completion_tokens: int,
+        temperature: float,
+        reasoning_effort: str | None = None,
+    ) -> NormalizedLLMResponse:
+        provider_calls.append(
+            (prompt, max_completion_tokens, reasoning_effort)
+        )
+        if "- source_piece_path=root\n" in prompt:
+            raise incomplete
+        if "- source_piece_path=root/1\n" in prompt:
+            generated_text = "left segment analysis"
+        elif "- source_piece_path=root/2\n" in prompt:
+            generated_text = "right segment analysis"
+        else:
+            generated_text = "bounded summary"
+        return NormalizedLLMResponse(
+            generated_text=generated_text,
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        )
+
+    provider.generate.side_effect = generate
+    provider.close = AsyncMock()
+    service = ModelService(
+        settings=Settings(
+            groq_api_key="test-placeholder",
+            groq_model="mock-model",
+            max_completion_tokens=configured_max_completion_tokens,
+        ),
+        provider=provider,
+    )
+    budgeted_chunk_limits: dict[str, int] = {}
+    assert_prompt_budget = service._assert_prompt_budget
+
+    def track_prompt_budget(
+        system_instructions: str,
+        user_prompt: str,
+        expected_output_chars: int,
+    ) -> None:
+        if "- base64_source_utf8:\n" in user_prompt:
+            assert system_instructions == GROQ_SYSTEM_INSTRUCTIONS
+            budgeted_chunk_limits[user_prompt] = (
+                expected_output_chars // service.estimated_chars_per_token
+            )
+        assert_prompt_budget(
+            system_instructions,
+            user_prompt,
+            expected_output_chars,
+        )
+
+    service._assert_prompt_budget = track_prompt_budget
+    source = "def example():\n    return 1\n"
+
+    with caplog.at_level(logging.INFO, logger="app.services.model_service"):
+        profile, _, _, _, evidence = asyncio.run(
+            service.generate_code_documentation(source, language="python")
+        )
+
+    chunk_prompts = [
+        (prompt, token_limit, reasoning_effort)
+        for prompt, token_limit, reasoning_effort in provider_calls
+        if "- base64_source_utf8:\n" in prompt
+    ]
+    assert len(chunk_prompts) == 3
+    assert len(budgeted_chunk_limits) == 3
+    root_prompt, root_token_limit, root_effort = chunk_prompts[0]
+    left_prompt, left_token_limit, left_effort = chunk_prompts[1]
+    right_prompt, right_token_limit, right_effort = chunk_prompts[2]
+    expected_root_token_limit = min(
+        configured_max_completion_tokens,
+        math.ceil(service.chunk_output_chars / service.estimated_chars_per_token),
+    )
+    assert root_token_limit == expected_root_token_limit
+    assert root_effort == left_effort == right_effort == "low"
+    assert budgeted_chunk_limits == {
+        prompt: token_limit
+        for prompt, token_limit, _reasoning_effort in chunk_prompts
+    }
+    assert (
+        max(root_token_limit, left_token_limit, right_token_limit)
+        <= configured_max_completion_tokens
+    )
+    assert len({prompt for prompt, _token_limit, _effort in chunk_prompts}) == 3
+
+    def decode_source(prompt: str) -> str:
+        encoded = prompt.split("- base64_source_utf8:\n", maxsplit=1)[1]
+        return base64.b64decode(encoded).decode("utf-8")
+
+    assert left_token_limit == min(
+        configured_max_completion_tokens,
+        math.ceil(
+            service.chunk_output_chars
+            * len(decode_source(left_prompt))
+            / len(source)
+            / service.estimated_chars_per_token
+        ),
+    )
+    assert right_token_limit == min(
+        configured_max_completion_tokens,
+        math.ceil(
+            service.chunk_output_chars
+            * len(decode_source(right_prompt))
+            / len(source)
+            / service.estimated_chars_per_token
+        ),
+    )
+    assert left_token_limit < root_token_limit
+    assert right_token_limit < root_token_limit
+    assert decode_source(left_prompt) + decode_source(right_prompt) == source
+    assert "source_piece_path=root/1" in left_prompt
+    assert "source_piece_path=root/2" in right_prompt
+    recovery_records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.model_service"
+        and hasattr(record, "recovery_outcome")
+    ]
+    assert any(
+        record.split_depth == 0
+        and record.piece_index == 0
+        and record.piece_character_count == len(source)
+        and record.recovery_outcome == "split"
+        for record in recovery_records
+    )
+    assert any(
+        record.split_depth == 1
+        and record.piece_index == 1
+        and record.recovery_outcome == "recovered"
+        for record in recovery_records
+    )
+    assert any(
+        record.split_depth == 1
+        and record.piece_index == 2
+        and record.recovery_outcome == "recovered"
+        for record in recovery_records
+    )
+    assert source not in caplog.text
+
+    chunk_id = profile.chunks[0].chunk_id
+    aggregation_prompt = next(
+        prompt
+        for prompt, _token_limit, _reasoning_effort in provider_calls
+        if "- json_context:\n" in prompt
+    )
+    chunk_analyses = json.loads(
+        aggregation_prompt.split("- json_context:\n", maxsplit=1)[1]
+    )["chunk_analyses"]
+    combined_analysis = chunk_analyses[0]
+    assert f"## Chunk {chunk_id}" in combined_analysis
+    assert combined_analysis.index("left segment analysis") < combined_analysis.index(
+        "right segment analysis"
+    )
+    assert evidence.expected_chunk_ids == [chunk_id]
+    assert evidence.covered_chunk_ids == [chunk_id]
+    assert evidence.complete is True
+
+
+@pytest.mark.parametrize(
+    ("source_text", "split_depth"),
+    [("x", 0), ("xy", 5)],
+)
+def test_chunk_analysis_stops_at_irreducible_or_split_limit(
+    source_text: str,
+    split_depth: int,
+) -> None:
+    provider = AsyncMock()
+    incomplete = ProviderIncompleteResponseError("length-limited response")
+    provider.generate.side_effect = incomplete
+    provider.close = AsyncMock()
+    service = ModelService(
+        settings=Settings(
+            groq_api_key="test-placeholder",
+            groq_model="mock-model",
+        ),
+        provider=provider,
+    )
+    chunk = CodeChunk(
+        chunk_id="chunk-0001",
+        file_name="test.py",
+        language="python",
+        start_line=1,
+        end_line=1,
+        start_char=0,
+        end_char=len(source_text),
+        start_column=1,
+        end_column=len(source_text) + 1,
+        source_text=source_text,
+    )
+
+    with pytest.raises(
+        ProviderIncompleteResponseError,
+        match="chunk-analysis segment remained incomplete after bounded splitting",
+    ) as raised:
+        asyncio.run(
+            service._analyze_chunk_with_recovery(
+                chunk,
+                split_depth=split_depth,
+            )
+        )
+
+    assert raised.value.__cause__ is incomplete
+    assert provider.generate.await_count == 1
 
 
 def test_code_documentation_provider_failure_propagates() -> None:
@@ -386,7 +615,7 @@ def test_large_symbol_indexes_have_explicit_budget_behavior(symbol_count: int) -
         assert "chunk_references" in context
 
 
-def test_oversized_intermediate_summary_fails_or_splits() -> None:
+def test_oversized_intermediate_summary_splits_and_summarizes() -> None:
     provider = AsyncMock()
     provider.generate.return_value = NormalizedLLMResponse(
         generated_text="# summary",
@@ -398,18 +627,197 @@ def test_oversized_intermediate_summary_fails_or_splits() -> None:
     settings = Settings(
         groq_api_key="test-placeholder",
         groq_model="mock-model",
-        code_context_window_estimate_tokens=200,
+        code_context_window_estimate_tokens=300,
         code_aggregation_output_chars=100,
     )
     service = ModelService(settings=settings, provider=provider)
 
     summary = asyncio.run(
         service._summarize_intermediate_group(
-            ["chunk one", "chunk two"]
+            ["chunk one " * 20, "chunk two " * 20]
         )
     )
     assert isinstance(summary, tuple)
     assert isinstance(summary[0], str)
+    assert provider.generate.await_count == 3
+
+
+def _intermediate_group_fixture() -> tuple[
+    list[tuple[str, tuple[str, ...]]],
+    EvidenceManifest,
+]:
+    chunks = [
+        CodeChunk(
+            chunk_id=f"chunk-{index}",
+            file_name="test.py",
+            language="python",
+            start_line=index,
+            end_line=index,
+            start_char=index * 10,
+            end_char=index * 10 + 5,
+            start_column=1,
+            end_column=6,
+            source_text="value",
+        )
+        for index in range(1, 5)
+    ]
+    return (
+        [
+            (f"analysis-{chunk.chunk_id}", (chunk.chunk_id,))
+            for chunk in chunks
+        ],
+        EvidenceManifest(chunks),
+    )
+
+
+def _chunk_analyses_from_prompt(prompt: str) -> list[str]:
+    serialized = prompt.split("- json_context:\n", maxsplit=1)[1]
+    return json.loads(serialized)["chunk_analyses"]
+
+
+def test_incomplete_intermediate_group_splits_in_order_and_preserves_references() -> None:
+    provider = AsyncMock()
+    incomplete = ProviderIncompleteResponseError(
+        "provider returned an incomplete response"
+    )
+    provider.generate.side_effect = [
+        incomplete,
+        NormalizedLLMResponse(
+            generated_text="summary-left",
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        ),
+        NormalizedLLMResponse(
+            generated_text="summary-right",
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        ),
+        NormalizedLLMResponse(
+            generated_text="summary-merged",
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        ),
+    ]
+    provider.close = AsyncMock()
+    service = ModelService(
+        settings=Settings(
+            groq_api_key="test-placeholder",
+            groq_model="mock-model",
+        ),
+        provider=provider,
+    )
+    documents, manifest = _intermediate_group_fixture()
+
+    summary, chunk_ids = asyncio.run(
+        service._summarize_intermediate_group(
+            documents,
+            manifest=manifest,
+        )
+    )
+
+    prompts = [
+        call.args[0]
+        for call in provider.generate.await_args_list
+    ]
+    assert summary == "summary-merged"
+    assert chunk_ids == manifest.chunk_ids
+    assert provider.generate.await_count == 4
+    assert _chunk_analyses_from_prompt(prompts[0]) == [
+        f"analysis-chunk-{index}" for index in range(1, 5)
+    ]
+    assert _chunk_analyses_from_prompt(prompts[1]) == [
+        "analysis-chunk-1",
+        "analysis-chunk-2",
+    ]
+    assert _chunk_analyses_from_prompt(prompts[2]) == [
+        "analysis-chunk-3",
+        "analysis-chunk-4",
+    ]
+    assert _chunk_analyses_from_prompt(prompts[3]) == [
+        "summary-left",
+        "summary-right",
+    ]
+
+
+def test_incomplete_single_item_intermediate_summary_fails_clearly() -> None:
+    provider = AsyncMock()
+    original_error = ProviderIncompleteResponseError(
+        "provider returned an incomplete response"
+    )
+    provider.generate.side_effect = original_error
+    provider.close = AsyncMock()
+    service = ModelService(
+        settings=Settings(
+            groq_api_key="test-placeholder",
+            groq_model="mock-model",
+        ),
+        provider=provider,
+    )
+    documents, manifest = _intermediate_group_fixture()
+
+    with pytest.raises(
+        ProviderIncompleteResponseError,
+        match="single-item intermediate summary remained incomplete",
+    ) as raised:
+        asyncio.run(
+            service._summarize_intermediate_group(
+                documents[:1],
+                manifest=manifest,
+            )
+        )
+
+    assert raised.value.__cause__ is original_error
+    assert provider.generate.await_count == 1
+
+
+def test_incomplete_combined_summary_does_not_repeat_recovery_requests() -> None:
+    provider = AsyncMock()
+    provider.generate.side_effect = [
+        ProviderIncompleteResponseError("initial incomplete response"),
+        NormalizedLLMResponse(
+            generated_text="summary-left",
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        ),
+        NormalizedLLMResponse(
+            generated_text="summary-right",
+            provider="groq",
+            model="mock-model",
+            latency_ms=1.0,
+        ),
+        ProviderIncompleteResponseError("combined incomplete response"),
+    ]
+    provider.close = AsyncMock()
+    service = ModelService(
+        settings=Settings(
+            groq_api_key="test-placeholder",
+            groq_model="mock-model",
+        ),
+        provider=provider,
+    )
+    documents, manifest = _intermediate_group_fixture()
+
+    with pytest.raises(
+        ProviderIncompleteResponseError,
+        match="Combined intermediate summaries remained incomplete",
+    ):
+        asyncio.run(
+            service._summarize_intermediate_group(
+                documents,
+                manifest=manifest,
+            )
+        )
+
+    prompts = [
+        call.args[0]
+        for call in provider.generate.await_args_list
+    ]
+    assert provider.generate.await_count == 4
+    assert len(set(prompts)) == len(prompts)
 
 
 @pytest.mark.parametrize("project_size_chars", [100_000, 500_000, 1_000_000, 2_000_000])
@@ -455,3 +863,74 @@ def test_realistic_large_project_evidence_manifest(project_size_chars: int) -> N
     assert evidence.missing_chunk_ids == []
     assert evidence.covered_chunk_ids == sorted(expected_ids)
     assert provider.generate.await_count < 10_000
+
+
+@pytest.mark.parametrize(
+    ("failed_call", "expected_stage"),
+    [
+        (1, "chunk_analysis"),
+        (2, "intermediate_summary"),
+        (3, "project_synthesis"),
+        (4, "technical_documentation"),
+        (5, "technical_specification"),
+        (6, "runbook"),
+    ],
+)
+def test_code_documentation_failure_logs_generation_stage_without_prompt_data(
+    failed_call: int,
+    expected_stage: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = AsyncMock()
+    success = NormalizedLLMResponse(
+        generated_text="safe summary",
+        provider="groq",
+        model="mock-model",
+        latency_ms=1.0,
+    )
+    provider.generate.side_effect = [
+        *[success for _ in range(failed_call - 1)],
+        ProviderRequestError(
+            "source=TOP_SECRET password=secret Bearer token",
+            provider_category="request",
+            http_status=429,
+        ),
+    ]
+    provider.close = AsyncMock()
+    settings = Settings(
+        groq_api_key="test-placeholder",
+        groq_model="mock-model",
+    )
+    service = ModelService(settings=settings, provider=provider)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ProviderRequestError):
+            asyncio.run(
+                service.generate_code_documentation(
+                    "def one():\n    return 1\n",
+                    language="python",
+                )
+            )
+
+    failure_record = next(record for record in caplog.records if
+        record.name == "app.services.model_service"
+        and "Model generation stage failed" in record.message
+    )
+    assert failure_record.generation_stage == expected_stage
+    assert failure_record.exception_class == "ProviderRequestError"
+    assert failure_record.provider_category == "request"
+    assert failure_record.diagnostic_message == (
+        "The provider rejected the generation request."
+    )
+    assert failure_record.http_status == 429
+    assert f"generation_stage={expected_stage}" in failure_record.message
+    assert "exception_class=ProviderRequestError" in failure_record.message
+    assert "provider_category=request" in failure_record.message
+    assert "http_status=429" in failure_record.message
+    assert (
+        "diagnostic_message=The provider rejected the generation request."
+        in failure_record.message
+    )
+    assert "TOP_SECRET" not in caplog.text
+    assert "password=secret" not in caplog.text
+    assert "Bearer token" not in caplog.text

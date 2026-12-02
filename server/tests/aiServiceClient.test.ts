@@ -147,6 +147,56 @@ describe('AI service client', () => {
       code: 'AI_SERVICE_REJECTED',
       message: 'The AI service could not process this generation request.',
       retryable: false,
+      httpStatus: 422,
+    });
+  });
+
+  it('retains the AI service HTTP status for server-side diagnostics', async () => {
+    const error = new AxiosError('secret provider response');
+    Object.defineProperty(error, 'response', {
+      value: {
+        status: 502,
+        data: { detail: 'secret provider response' },
+      },
+    });
+    post.mockRejectedValue(error);
+
+    await expect(
+      generateWithAIService({
+        type: 'code-documentation',
+        sourceContent: 'print("hello")',
+      }),
+    ).rejects.toMatchObject({
+      code: 'AI_SERVICE_UNAVAILABLE',
+      message: 'The AI service is temporarily unavailable.',
+      retryable: true,
+      httpStatus: 502,
+    });
+  });
+
+  it('treats a marked incomplete generation response as terminal', async () => {
+    const error = new AxiosError('sensitive provider response');
+    Object.defineProperty(error, 'response', {
+      value: {
+        status: 502,
+        headers: {
+          'x-docforge-error-code': 'AI_GENERATION_INCOMPLETE',
+        },
+        data: { detail: 'sensitive provider response' },
+      },
+    });
+    post.mockRejectedValue(error);
+
+    await expect(
+      generateWithAIService({
+        type: 'code-documentation',
+        sourceContent: 'print("hello")',
+      }),
+    ).rejects.toMatchObject({
+      code: 'AI_GENERATION_INCOMPLETE',
+      message: 'The AI service returned an incomplete response.',
+      retryable: false,
+      httpStatus: 502,
     });
   });
 });

@@ -43,9 +43,15 @@ def _generation_error(exc: Exception) -> HTTPException:
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="The generation request exceeded the provider context limit.",
         )
+    if isinstance(exc, ProviderIncompleteResponseError):
+        return HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The generation provider returned an incomplete response.",
+            headers={"X-DocForge-Error-Code": "AI_GENERATION_INCOMPLETE"},
+        )
     if isinstance(
         exc,
-        (ProviderEmptyResponseError, ProviderIncompleteResponseError),
+        ProviderEmptyResponseError,
     ):
         return HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

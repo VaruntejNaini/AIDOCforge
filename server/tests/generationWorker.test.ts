@@ -65,6 +65,10 @@ beforeEach(() => {
   generationModel.updateOne.mockReset();
 });
 
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
 describe('generation worker', () => {
   it('calls the AI service and persists normalized documents on success', async () => {
     const generation = setGeneration();
@@ -175,5 +179,64 @@ describe('generation worker', () => {
         },
       },
     );
+  });
+
+  it('fails deterministic incomplete generations without retrying the job', async () => {
+    setGeneration();
+    generateWithAI.mockRejectedValue(
+      new AIServiceError(
+        'AI_GENERATION_INCOMPLETE',
+        'The AI service returned an incomplete response.',
+        false,
+        502,
+      ),
+    );
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(processGenerationJob(mockJob(0, 3))).rejects.toBeInstanceOf(
+      UnrecoverableError,
+    );
+
+    expect(generateWithAI).toHaveBeenCalledTimes(1);
+    expect(generationModel.updateOne).toHaveBeenLastCalledWith(
+      { _id: generationId, status: { $ne: 'completed' } },
+      {
+        $set: {
+          status: 'failed',
+          error: {
+            code: 'AI_GENERATION_INCOMPLETE',
+            message: 'The AI service returned an incomplete response.',
+          },
+        },
+      },
+    );
+  });
+
+  it('logs the sanitized AI error code and HTTP status', async () => {
+    setGeneration();
+    generateWithAI.mockRejectedValue(
+      new AIServiceError(
+        'AI_SERVICE_UNAVAILABLE',
+        'The AI service is temporarily unavailable.',
+        true,
+        502,
+      ),
+    );
+    const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(processGenerationJob(mockJob())).rejects.toThrow(
+      'The AI service is temporarily unavailable.',
+    );
+
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.stringContaining('"errorCode":"AI_SERVICE_UNAVAILABLE"'),
+    );
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.stringContaining('"exceptionClass":"AIServiceError"'),
+    );
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.stringContaining('"httpStatus":502'),
+    );
+    expect(errorLog.mock.calls[0][0]).not.toContain('sourceContent');
   });
 });
